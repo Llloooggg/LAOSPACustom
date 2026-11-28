@@ -10,19 +10,21 @@ module and rebooting restores the stock files.
 
 ## Contents
 
-| Path | What it is |
-| --- | --- |
-| `system/vendor/bin/sensor-notifier` | LineageOS 23.2 `sensor-notifier` with `RawLightNotifier` (the ALS fix). Patched `dlopen` path. |
-| `system/vendor/lib64/nt/l` | LineageOS 23.2 `libssccalapi@2.0.so`, private copy with `RUNPATH`/`NEEDED` rewritten. |
-| `system/vendor/lib64/nt/s` | LineageOS 23.2 `libssc.so`, private copy for `nt/l`. |
-| `sepolicy.rule` | `qipcrtr` access for `vendor_sensor_notifier`; narrow `allow magisk proc_net` for the BBR sysctls. |
-| `service.sh` | Relabels `nt/*` to `vendor_file`, restarts the notifier, enables BBR + `fq`. |
-| `post-fs-data.sh` | Restores exec bits, applies the two `system.prop` values, drops the rounded-corner disabling prop. |
-| `system.prop` | `ro.surface_flinger.clear_slots_with_set_layer_buffer=true`, `ro.input.video_enabled=false`. |
-| `system/vendor/usr/keylayout/*.kl` | Headset button mapping for `ukee` and `waipio` sound cards. |
-| `build.ps1`, `.github/workflows` | Local build script and CI that publishes a release zip on tag. |
+| Path                                | What it is                                                                                                                                                                       |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `system/vendor/bin/sensor-notifier` | LineageOS 23.2 `sensor-notifier` with `RawLightNotifier` (the ALS fix). Patched `dlopen` path.                                                       |
+| `system/vendor/lib64/nt/l`          | LineageOS 23.2 `libssccalapi@2.0.so`, private copy with `RUNPATH`/`NEEDED` rewritten.                                                                |
+| `system/vendor/lib64/nt/s`          | LineageOS 23.2 `libssc.so`, private copy for `nt/l`.                                                                                                 |
+| `sepolicy.rule`                     | `qipcrtr` access for `vendor_sensor_notifier`; narrow `allow magisk proc_net` for the BBR sysctls.                                                   |
+| `service.sh`                        | Relabels `nt/*` to `vendor_file`, restarts the notifier, enables BBR + `fq`.                                                                         |
+| `post-fs-data.sh`                   | Restores exec bits, drops the rounded-corner disabling prop.                                                                                         |
+| `system.prop`                       | `ro.surface_flinger.clear_slots_with_set_layer_buffer=true`, `ro.input.video_enabled=false`, `ro.surface_flinger.vsync_event_phase_offset_ns=-2000000`, `ro.surface_flinger.vsync_sf_event_phase_offset_ns=-2000000`. |
+| `system/vendor/usr/keylayout/*.kl`  | Headset button mapping for `ukee` and `waipio` sound cards.                                                                                          |
+| `build.ps1`, `.github/workflows`    | Local build script and CI that publishes a release zip on tag.                                                                                       |
 
-## Auto-brightness (ALS)
+## Tweaks
+
+### Auto-brightness (ALS)
 
 The stock PA build ships a `sensor-notifier` without the light extension, so
 `tcs3701` (behind the panel) is published uncompensated: a white UI at 15%
@@ -50,7 +52,187 @@ Two extra bits are required for the vendor stack to accept it:
 SELinux stays enforcing. The rules are limited to the notifier domain and to
 `magisk` writing the two sysctl files.
 
-## TCP BBR
+### 60 Hz phase
+
+This is the investigation behind the shipped `-2/-2` profile. Short version:
+the stock 60 Hz path has zero extra deadline margin; shifting both phases
+2 ms earlier gives it the margin the 90/120 paths have, without render-ahead.
+
+#### Symptom
+
+Forcing the display to 60 Hz made UI transitions stutter while 90/120 were
+smooth. Games and video were fine. The stock 60 Hz path is the AOSP fallback:
+app phase `+1 ms`, SF phase `+1 ms`, HWC `presentationDeadline` equal to one
+period (16.7 ms) — no extra margin.
+
+#### How the phases work
+
+AOSP `services/surfaceflinger/Scheduler/VsyncConfiguration.cpp`:
+
+```cpp
+PhaseOffsets::PhaseOffsets(Fps fps)
+      : PhaseOffsets(fps,
+                     sysprop::vsync_event_phase_offset_ns(1000000),     // app
+                     sysprop::vsync_sf_event_phase_offset_ns(1000000),  // SF
+                     ...);
+
+VsyncConfigSet constructOffsets(nsecs_t vsyncDuration) const {
+    if (vsyncDuration < 15ms) return getHighFpsOffsets(vsyncDuration);
+    else                       return getDefaultOffsets(vsyncDuration);
+}
+```
+
+- 60 Hz = 16.7 ms >= 15 ms -> default offsets (1 ms / 1 ms).
+- 90/120 < 15 ms -> high-fps offsets (`debug.sf.high_fps_*` plus Qualcomm
+  `advanced_sf_offsets.xml`).
+
+Work durations:
+
+```
+sfWorkDuration  = period - sfOffset
+appWorkDuration = period + (sfOffset - appOffset)   // + period if < period
+```
+
+The app window is therefore always at least one period. If `app > sf`, the
+formula wraps and the app gets nearly two periods — Android's "render ahead",
+which adds one frame of latency.
+
+From the device dumps the HWC deadline follows:
+
+```
+deadline ≈ period - sfOffset + 1 ms
+```
+
+This fits every measured mode (60 stock, 60 deep, 90, 120, 60 tuned). It is
+empirical: the exact `+1 ms` was not located in source.
+
+#### Stock vs tuned paths
+
+| Mode | app offset | SF offset | app window | SF window | deadline |
+|---|---|---|---|---|---|
+| 60 stock | +1 | +1 | 16.7 | 15.7 | 16.7 |
+| 90 | +1 | -5 | 10.1 | 16.1 | 17.1 |
+| 120 | +1 | -4 | 3.3 | 12.3 | 13.3 |
+
+The 120 app window is tiny because the app renders quickly at 120; the tuned
+path prioritises SF/composition and the deadline. 60 was left on the generic
+default.
+
+Why 60 is untuned:
+
+- AOSP's 15 ms threshold is a hard branch; 60 never reaches the high-fps path.
+- Qualcomm's `advanced_sf_offsets.xml` only lists 90/120/144/180.
+- AOSPA's `device_xiaomi_marble` does not override the 60 phase.
+- Pixel 4 uses app `+2 ms` / SF `+6 ms` at 60 Hz (Android Developers Blog,
+  "High refresh rate rendering on Android"); vendors are expected to tune per
+  panel, and many do not (Google issue 197649204).
+
+#### Profiles tested
+
+All profiles are set through
+`ro.surface_flinger.vsync_event_phase_offset_ns` (app) and
+`ro.surface_flinger.vsync_sf_event_phase_offset_ns` (SF), then a reboot.
+Measurements: `dumpsys SurfaceFlinger` (phases/durations),
+`dumpsys display` (deadline), `dumpsys gfxinfo` for launcher/SystemUI, and
+`dumpsys SurfaceFlinger --timestats` during 12 app open/close cycles.
+
+| Profile | app | SF | app window | SF window | deadline | launcher p99 / jank | SF jank | Notes |
+|---|---|---|---|---|---|---|---|---|
+| stock | +1 | +1 | 16.7 | 15.7 | 16.7 | 12–14 / 0.5–2% | — | stutter |
+| 24% XML | +1 | -4 | 28.3 (render-ahead) | 20.7 | 21.7 | not measured | — | felt better, one extra frame |
+| deep | +2 | +6 | 20.7 | 10.7 | 11.7 | not measured | — | felt like stock |
+| -4/-4 | -4 | -4 | 16.7 | 20.7 | 21.7 | 12–14 / 0–0.98% | ~20% | good transitions, high SF counter |
+| -1/-4 | -1 | -4 | 30.3 (render-ahead) | 20.7 | 21.7 | not measured | — | uniformly worse ("sand") |
+| **-2/-2** | **-2** | **-2** | **16.7** | **18.7** | **19.7** | **12 / 0.78%** | **2.7%** | chosen |
+
+Measurement notes:
+
+- The launcher transition p99 was 12 ms (510 frames, 0–0.98% jank). A full
+  16.7 ms period covers it.
+- App cold-start first frames are much slower (p99 57–105 ms for
+  Settings/Calculator/Gallery); they are covered by the starting window and
+  are not fixed by the phase. They remain the source of occasional "creaks"
+  on cold opens.
+- `sfSchedulingJankyFrames` is an internal scheduling classification, not
+  necessarily a visible drop. It was ~20% at -4 and 2.7% at -2 in settled
+  runs; the visible launcher/SystemUI jank was similar.
+- Run-to-run noise is significant; the first run after boot is a warm-up and
+  should be discarded.
+
+#### Why -2/-2
+
+- `app == sf` -> `appWorkDuration = period` (16.7 ms), so no render-ahead and
+  no extra frame of latency.
+- SF window = 18.7 ms, far above the measured composition time (~1–2 ms).
+- deadline = 19.7 ms, above the period (16.7), so the 60 Hz path finally has
+  the margin the tuned high-fps paths have.
+- The sweep showed the same launcher p99 as -4 (12 ms) with much lower SF
+  jank and a smaller phase shift (less potential input latency).
+
+Caveats:
+
+- Input-to-photon latency was not measured; a negative app phase moves the
+  app vsync before the hardware vsync. The effect was accepted subjectively.
+- The deadline formula is empirical.
+- The SF jank difference may be partly run-to-run variance.
+
+#### Reproduce / tune another device
+
+1. Confirm the mode and phases:
+   `dumpsys SurfaceFlinger | grep -E 'app phase|SF phase|app duration|SF duration'`
+   `dumpsys display | grep presentationDeadlineNanos`
+2. Measure the transition p99:
+   `dumpsys gfxinfo com.android.launcher3 reset`, open/close a few apps,
+   `dumpsys gfxinfo com.android.launcher3 | grep percentile`.
+3. Measure composition time:
+   `dumpsys SurfaceFlinger --timestats -enable`, interact,
+   `--timestats -dump | grep -E 'averageFrameDuration|jankyFrames'`.
+4. Pick `SF` so that `deadline = period - sf + 1 ms` is above the period with
+   enough margin, and `SF window = period - sf` is above the composition time.
+5. Pick `app = sf` for no render-ahead (app window = period), or `app > sf`
+   for render-ahead (app window > period, one extra frame of latency).
+6. Set the props, reboot, verify the dump, and A/B against the previous
+   profile. Discard the first run after boot.
+
+### Hardware rounded corners
+
+- **What:** `post-fs-data.sh` deletes the ODM property
+  `vendor.display.enable_rounded_corner`.
+- **Why:** the ODM ships that property with a value that disables the display
+  composer's rounded-corner path. Removing it lets the composer draw the
+  panel corners in hardware instead of masking them on the GPU. It also
+  avoids the clipping/aliasing that the fallback path produces on the
+  waterfall edges. Removing the module restores the ODM property.
+
+### V4L input scan off
+
+- **What:** `ro.input.video_enabled=false` in `system.prop`.
+- **Why:** `libinputreader.so` opens a V4L2 video-input device when this
+  property is enabled. `marble` has no such device, so the probe is dead
+  weight: it adds input-open latency and log noise. Turning it off keeps the
+  input reader from scanning a node that will never appear.
+
+### Earlier SF buffer-slot release
+
+- **What:** `ro.surface_flinger.clear_slots_with_set_layer_buffer=true`.
+- **Why:** with the property set, SurfaceFlinger drops the other buffer slots
+  when a new layer buffer is set, so the previous buffers are released
+  earlier. That shortens the buffer-queue lifetime and reduces the chance of
+  a stale frame or buffer stuffing. Remove the property to return to the
+  stock behaviour.
+
+### Headset buttons
+
+- **What:** `ukee-mtp-snd-card_Button_Jack.kl` and
+  `waipio-mtp-snd-card_Button_Jack.kl` map `226 HEADSETHOOK`, `114
+  VOLUME_UP`, `115 VOLUME_DOWN`.
+- **Why:** the headset button jack is decoded through these keylayout files.
+  The module ships the mapping so the hook and volume buttons work on builds
+  where the stock file is missing or mis-mapped. On the current build the
+  stock file already contains the same mapping, so this is a no-op safety
+  net rather than an active fix.
+
+### TCP BBR
 
 `service.sh` sets `net.ipv4.tcp_congestion_control=bbr` and
 `net.core.default_qdisc=fq` at late_start. The Glow kernel (5.10) has BBR
@@ -58,16 +240,6 @@ built in, so no kernel change is involved. The only SELinux addition is
 `allow magisk proc_net file { write open }`, because the script runs in the
 Magisk shell domain. Remove those two lines from `service.sh` (and the rule)
 if you want the stock CUBIC behaviour back.
-
-## What is *not* included
-
-- No fingerprint HAL changes: `marble` has a side-mounted reader, and the
-  UDFPS/LHBM code from `sm8450-common` does not apply to it.
-- No GPU voltage / KonaBess changes: `vendor_boot` and `dtbo` are not touched.
-- No Bluetooth property overrides: the stock stack already advertises the
-  codecs and the battery service client, so nothing is forced.
-- No brightness config or gamma changes: `config_autoBrightnessAdjustmentMaxGamma`
-  is already 105% on this build.
 
 ## Install
 
@@ -82,7 +254,7 @@ To remove: disable or delete the module in Magisk and reboot.
 - `LineageOS/android_device_xiaomi_sm8450-common` `lineage-23.2` `sensors/sensor-notifier`
 - BBR sysctls and the `fq` qdisc are standard Linux 5.10 interfaces.
 
-## Sound
+## Other modules
 
-Dolby: [Dolby Atmos Sony Xperia 5 V](https://github.com/reiryuki/Dolby-Atmos-Sony-Xperia-5-V-Magisk-Module)
-(DAX 3.7, config 3.4.0). Provided by a separate module, not by this one.
+- Dolby: [Dolby Atmos Sony Xperia 5 V](https://github.com/reiryuki/Dolby-Atmos-Sony-Xperia-5-V-Magisk-Module)
+  (DAX 3.7, config 3.4.0).
