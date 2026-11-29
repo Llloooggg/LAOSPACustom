@@ -56,7 +56,8 @@ SELinux stays enforcing. The rules are limited to the notifier domain and to
 
 This is the investigation behind the shipped `-4/-4` profile. Short version:
 the stock 60 Hz path has zero extra deadline margin; shifting both phases
-4 ms earlier gives it more margin than the 90/120 paths, without render-ahead.
+4 ms earlier gives it the same 5 ms of margin over the period as the tuned
+120 Hz path (90 Hz has 6 ms), without render-ahead.
 
 #### Symptom
 
@@ -168,7 +169,8 @@ Measurement notes:
   single-frame miss on transitions and the overscroll spring.
 - The launcher p99 is the same as -2 (12 ms), but p99 does not describe the
   rare late frames; the subjective A/B on the same build put -4 ahead.
-- The earlier app phase also matches the lead used by the tuned 120 Hz path.
+- The SF phase matches the `-4 ms` offset used by the tuned 120 Hz path; the
+  app phase stays equal to SF, so there is no render-ahead.
 
 Caveats:
 
