@@ -248,6 +248,42 @@ built in, so no kernel change is involved. The only SELinux addition is
 Magisk shell domain. Remove those two lines from `service.sh` (and the rule)
 if you want the stock CUBIC behaviour back.
 
+## Device workarounds (not shipped)
+
+These are device-side settings, not files in the module. They are documented
+because they were needed to work around ROM/kernel bugs on this device.
+
+### HDR off for the Telegram/YouTube freeze
+
+- **What:** disable HDR10, HLG and HDR10+ globally:
+
+  ```bash
+  adb shell cmd display set-user-disabled-hdr-types 2 3 4
+  ```
+
+  Check or revert:
+
+  ```bash
+  adb shell cmd display get-user-disabled-hdr-types
+  adb shell cmd display set-user-disabled-hdr-types
+  ```
+
+- **Why:** with an HDR video playing, opening the volume overlay intermittently
+  froze the UI. The captured ANR was in SystemUI's `VolumeDialogImpl`: input
+  waited 5 s, the volume surface had an unsignaled fence, and dmesg showed
+  `kgsl kgsl-3d0: GPU CX wait timeout` with `gmu-vddcx N` and
+  `kgsl-iommu-vddcx N`. The HDR layer was active at the time
+  (`numHdrLayers(1)`, `desiredRatio(5.00)`). This points to a GPU/display
+  composition hang in the HDR path, not to the vsync phase tuning.
+- **Result:** after disabling these HDR types the freeze stopped reproducing
+  in normal use. This is a workaround, not a root-cause fix; it is global
+  (all apps) and HDR video is tone-mapped to SDR.
+- **Persistence:** the value is stored in global settings
+  (`user_disabled_hdr_formats`) and survives reboots. It is not a prop and is
+  not part of the module zip.
+- **Alternatives:** `ifpc=0` is untested; the proper fix belongs in the
+  vendor/KGSL/display stack.
+
 ## Install
 
 Flash the release zip in Magisk (or `magisk --install-module <zip>`) and
