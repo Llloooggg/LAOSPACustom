@@ -1,4 +1,4 @@
 ro.surface_flinger.clear_slots_with_set_layer_buffer=true
 ro.input.video_enabled=false
-ro.surface_flinger.vsync_event_phase_offset_ns=-2000000
-ro.surface_flinger.vsync_sf_event_phase_offset_ns=-2000000
+ro.surface_flinger.vsync_event_phase_offset_ns=-4000000
+ro.surface_flinger.vsync_sf_event_phase_offset_ns=-4000000

@@ -18,7 +18,7 @@ module and rebooting restores the stock files.
 | `sepolicy.rule`                     | `qipcrtr` access for `vendor_sensor_notifier`; narrow `allow magisk proc_net` for the BBR sysctls.                                                   |
 | `service.sh`                        | Relabels `nt/*` to `vendor_file`, restarts the notifier, enables BBR + `fq`.                                                                         |
 | `post-fs-data.sh`                   | Restores exec bits, drops the rounded-corner disabling prop.                                                                                         |
-| `system.prop`                       | `ro.surface_flinger.clear_slots_with_set_layer_buffer=true`, `ro.input.video_enabled=false`, `ro.surface_flinger.vsync_event_phase_offset_ns=-2000000`, `ro.surface_flinger.vsync_sf_event_phase_offset_ns=-2000000`. |
+| `system.prop`                       | `ro.surface_flinger.clear_slots_with_set_layer_buffer=true`, `ro.input.video_enabled=false`, `ro.surface_flinger.vsync_event_phase_offset_ns=-4000000`, `ro.surface_flinger.vsync_sf_event_phase_offset_ns=-4000000`. |
 | `system/vendor/usr/keylayout/*.kl`  | Headset button mapping for `ukee` and `waipio` sound cards.                                                                                          |
 | `build.ps1`, `.github/workflows`    | Local build script and CI that publishes a release zip on tag.                                                                                       |
 
@@ -54,9 +54,9 @@ SELinux stays enforcing. The rules are limited to the notifier domain and to
 
 ### 60 Hz phase
 
-This is the investigation behind the shipped `-2/-2` profile. Short version:
+This is the investigation behind the shipped `-4/-4` profile. Short version:
 the stock 60 Hz path has zero extra deadline margin; shifting both phases
-2 ms earlier gives it the margin the 90/120 paths have, without render-ahead.
+4 ms earlier gives it more margin than the 90/120 paths, without render-ahead.
 
 #### Symptom
 
@@ -141,9 +141,9 @@ Measurements: `dumpsys SurfaceFlinger` (phases/durations),
 | stock | +1 | +1 | 16.7 | 15.7 | 16.7 | 12–14 / 0.5–2% | — | stutter |
 | 24% XML | +1 | -4 | 28.3 (render-ahead) | 20.7 | 21.7 | not measured | — | felt better, one extra frame |
 | deep | +2 | +6 | 20.7 | 10.7 | 11.7 | not measured | — | felt like stock |
-| -4/-4 | -4 | -4 | 16.7 | 20.7 | 21.7 | 12–14 / 0–0.98% | ~20% | good transitions, high SF counter |
+| **-4/-4** | **-4** | **-4** | **16.7** | **20.7** | **21.7** | **12–14 / 0–0.98%** | **~20%** | **chosen; best tail margin** |
 | -1/-4 | -1 | -4 | 30.3 (render-ahead) | 20.7 | 21.7 | not measured | — | uniformly worse ("sand") |
-| **-2/-2** | **-2** | **-2** | **16.7** | **18.7** | **19.7** | **12 / 0.78%** | **2.7%** | chosen |
+| -2/-2 | -2 | -2 | 16.7 | 18.7 | 19.7 | 12 / 0.78% | 2.7% | lower SF counter, 2 ms less margin |
 
 Measurement notes:
 
@@ -159,22 +159,27 @@ Measurement notes:
 - Run-to-run noise is significant; the first run after boot is a warm-up and
   should be discarded.
 
-#### Why -2/-2
+#### Why -4/-4
 
 - `app == sf` -> `appWorkDuration = period` (16.7 ms), so no render-ahead and
   no extra frame of latency.
-- SF window = 18.7 ms, far above the measured composition time (~1–2 ms).
-- deadline = 19.7 ms, above the period (16.7), so the 60 Hz path finally has
-  the margin the tuned high-fps paths have.
-- The sweep showed the same launcher p99 as -4 (12 ms) with much lower SF
-  jank and a smaller phase shift (less potential input latency).
+- SF window = 20.7 ms and deadline = 21.7 ms: 5 ms over the period, versus
+  3 ms at -2/-2. The extra tail margin is what removes the occasional
+  single-frame miss on transitions and the overscroll spring.
+- The launcher p99 is the same as -2 (12 ms), but p99 does not describe the
+  rare late frames; the subjective A/B on the same build put -4 ahead.
+- The earlier app phase also matches the lead used by the tuned 120 Hz path.
 
 Caveats:
 
 - Input-to-photon latency was not measured; a negative app phase moves the
   app vsync before the hardware vsync. The effect was accepted subjectively.
+- `sfSchedulingJankyFrames` was ~20% at -4 versus 2.7% at -2. That counter is
+  an internal scheduling classification, not a visible dropped frame; the
+  launcher/SystemUI jank counts were the same. It is treated as a counter
+  artifact/noise, but it is the main objective argument for -2.
 - The deadline formula is empirical.
-- The SF jank difference may be partly run-to-run variance.
+- The difference is small (2 ms) and the preference is partly subjective.
 
 #### Reproduce / tune another device
 

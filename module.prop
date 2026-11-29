@@ -1,6 +1,6 @@
 id=L_aospa_custom
 name=L AOSPA custom
-version=2.2
-versionCode=13
+version=2.3
+versionCode=14
 author=llloooggg
-description=Tweaks for POCO F5 (marble) on Paranoid Android Vauxite: sensor-notifier with RawLightNotifier (under-display ALS compensation), HW rounded corners, V4L input scan off, earlier release of SF buffer slots, headset volume keys fix, 60 Hz phase tuning.
+description=Tweaks for POCO F5 (marble) on Paranoid Android Vauxite: sensor-notifier with RawLightNotifier (under-display ALS compensation), HW rounded corners, V4L input scan off, earlier release of SF buffer slots, headset volume keys fix, 60 Hz phase tuning (-4/-4).
